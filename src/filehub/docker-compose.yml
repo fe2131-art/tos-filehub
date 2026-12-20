@@ -1,0 +1,181 @@
+# ============================================================
+# Filehub 0.4 for TOS 7 (#1055)
+# - Upstream: https://github.com/ericleung001/nas-filehub
+#   (Apache-2.0, see upstream-LICENSE.txt; GitHub API agrees,
+#   LICENSE text itself settles it).
+#   Image definition is the upstream repo itself (same Dockerfile).
+# - Image: ericleung001/nas-filehub:0.4 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-21: amd64
+#   211,643,433 B
+#   sha256:6ca193eecef4a745c51e0089f05bbd399d67949cc3d0324d5de5a5d563e93dcb,
+#   arm64 195,234,463 B
+#   sha256:318224101880474947577fad971cd9891c0dd22a679346f2b130a3d417c663af;
+#   manifest index sha256:9661121379b75397d4fc8e0de87d5bd2a054e7d3989508a090cfffeb9b8d6915.
+#   The version tag 0.4 is pinned; latest is prohibited.
+#   NOTE: Hub also lists 0.4.32 and latest, but all three tags
+#   share the SAME index digest (verified 2026-12-21), and the
+#   latest GitHub release is v0.4.32 (2026-12-03) with the version
+#   constant 0.4.32 in the source. 0.4 is an alias tag for the
+#   current 0.4.32 build, not an older build. Recheck before
+#   submitting: if v0.4.33+ appears on GitHub, revisit the tag.
+# - License: Apache-2.0 (LICENSE file, 10,716 B,
+#   sha256 593f014c5a2169ce6cb90cb687271e50cec97cc56e3f210e0ea31e3b84d1a493;
+#   canonical Apache-2.0 body; diff against apache.org text is
+#   only the title indent and a trailing "Copyright 2026 Eric"
+#   line in place of the APPENDIX boilerplate, verified
+#   2026-12-21).
+# - Single container, one published port: Web UI + WebDAV on 8080
+#   inside, 19670 on the NAS (the x-app-meta web port). Plain
+#   HTTP, no TLS.
+# - Data: /data holds files/ (user homes, shares, uploads),
+#   filehub.db (SQLite), thumbs/ (ffmpeg thumbnail cache),
+#   .session-secret (TOTP encryption key, mode 600),
+#   admin-credentials.txt + .env (first-boot credentials, 600).
+#   No other write locations exist in the upstream code (the
+#   static UI is embedded in the binary; upload temp sessions
+#   live under DATA_ROOT).
+# - Non-root: user 1000:1000. The stock entrypoint only does root
+#   work (chown + gosu) when started as uid 0; as uid 1000 it
+#   skips that branch entirely and execs the binary directly, so
+#   no gosu bridge is needed (verified from the entrypoint
+#   source). This package only wraps it with a D18 probe: if
+#   /data is not writable (review lab creates appdata
+#   root-owned), or an existing filehub.db is unreadable, the app
+#   runs from a live dir under /tmp with the DATA_ROOT / DB_PATH /
+#   THUMB_CACHE_DIR / CREDENTIALS_FILE / DOTENV_FILE env vars
+#   redirected there, because the app resolves all data paths
+#   from env vars (no cwd dependence, no symlinks needed).
+#   Without the redirect, db.Open would log.Fatal in the D18
+#   state, and the entrypoint's credential generation would
+#   silently fail leaving no admin account (EnsureAdmin skips
+#   an empty password). See research/terramaster-apps-1055.md
+#   section 4.
+# - Secrets (F10): no literal secret is baked into this file.
+#   The admin password (24 chars) + session secret (64 chars)
+#   are generated once by the stock entrypoint on first boot
+#   into admin-credentials.txt + .env (mode 600, never logged).
+#   The user signs in as admin and changes it under Settings.
+#   There is no fixed or default password. Self-registration is
+#   off by default; new sign-ups stay unusable until the admin
+#   approves them.
+# - External connections (C8, see research section 6): no
+#   telemetry, no update checks. The server only contacts
+#   outside services the user configures (SMTP, OIDC, OnlyOffice).
+#   WebDAV is on by default at /dav/ on the same port (auth
+#   required, no anonymous access). VAAPI hardware thumbnails
+#   are NOT available in this package: no /dev/dri is mounted,
+#   so thumbnails fall back to software ffmpeg.
+# - Healthcheck: the image ships none, so the compose probes
+#   GET /api/health with bash /dev/tcp (a real HTTP probe of the
+#   running app, not a --version probe). /bin/bash is a Debian
+#   essential package; the bootcheck verifies it exists in the
+#   image and the probe exits 0 while the app is up.
+# - Young project at version 0.4.x (repo created 2026-11-06).
+#   Disclosed in the .lang text and Remarks.
+# - /tmp is intentionally NOT bind-mounted: the image's own /tmp
+#   stays writable for the live-dir fallback even if a TOS /tmp
+#   volume were root-owned in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: ericleung001/nas-filehub:0.4
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - PUID=1000
+      - PGID=1000
+      - SECURE_COOKIES=false
+      - DATA_ROOT=/data/files
+      - DB_PATH=/data/filehub.db
+      - THUMB_CACHE_DIR=/data/thumbs
+      - THUMB_ENABLE=true
+      - THUMB_VAAPI=false
+      - LOGIN_RATE_LIMIT=10
+      - WEBDAV_ENABLED=true
+      - CREDENTIALS_FILE=/data/admin-credentials.txt
+      - DOTENV_FILE=/data/.env
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    ports:
+      - "19670:8080"
+    # Minimal entrypoint wrapper (D18 probe + env redirect to a
+    # live dir, then call the STOCK entrypoint). The stock
+    # entrypoint generates the first-boot credentials and execs
+    # the binary; as uid 1000 it does no chown/gosu at all (its
+    # root branch is skipped), so this wrapper only decides
+    # WHERE the data lives. The app resolves every data path
+    # from env vars, so redirecting the five vars below is
+    # enough (no symlinks, no cwd dependence).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Filehub 0.4 inline entrypoint (D18 probe + live-dir fallback).
+        set -eu
+        USE_LIVE=0
+        # Probe: the review lab creates appdata root-owned
+        # (D18 pattern), so fall back to a live dir under /tmp
+        # when /data is not writable. Even when /data is
+        # writable, an existing database owned by root with
+        # mode 600 cannot be opened by uid 1000 (db.Open would
+        # log.Fatal), so that is a live-dir case too.
+        if touch /data/.wprobe 2>/dev/null; then
+          rm -f /data/.wprobe
+          if [ -e /data/filehub.db ] && [ ! -r /data/filehub.db ]; then
+            USE_LIVE=1
+          fi
+        else
+          USE_LIVE=1
+        fi
+        if [ "$$USE_LIVE" = "1" ]; then
+          LIVE=/tmp/filehub-live
+          mkdir -p "$$LIVE/files" "$$LIVE/thumbs"
+          # Take in readable existing data first, so an upgrade
+          # keeps its files, database and credentials. cp -r
+          # (not -a) so ownership is not preserved: as uid 1000,
+          # cp -a would fail trying to chown to root. Re-add
+          # write permission right after (HabitTrove trap: a 555
+          # source would make the live dir read-only).
+          for entry in /data/* /data/.[!.]*; do
+            [ -e "$$entry" ] || continue
+            base="$$(basename "$$entry")"
+            [ -e "$$LIVE/$$base" ] && continue
+            [ -r "$$entry" ] || continue
+            cp -r "$$entry" "$$LIVE/" 2>/dev/null || true
+          done
+          chmod -R u+w "$$LIVE"
+          # Redirect every data path the binary reads from env.
+          # The stock entrypoint then generates the first-boot
+          # credentials into the live dir instead of /data.
+          export DATA_ROOT="$$LIVE/files"
+          export DB_PATH="$$LIVE/filehub.db"
+          export THUMB_CACHE_DIR="$$LIVE/thumbs"
+          export CREDENTIALS_FILE="$$LIVE/admin-credentials.txt"
+          export DOTENV_FILE="$$LIVE/.env"
+        fi
+        # Stock entrypoint: generates credentials once (mode
+        # 600, never logged), then execs the binary directly
+        # as uid 1000 (no chown, no gosu: that branch only
+        # runs when started as uid 0).
+        exec /app/docker-entrypoint.sh "$$@"
+    # Healthcheck: GET /api/health with bash /dev/tcp (bash is a
+    # Debian essential package; /api/health answers 200 without
+    # auth). This is a real probe of the running app, not a
+    # --version probe. Verified in the bootcheck (Phase D).
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' >&3; grep -q '200 OK' <&3"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19670
+    protocol: http
